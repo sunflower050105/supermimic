@@ -130,7 +130,10 @@ class MultiEncoderAE(nn.Module):
     hidden_dims: tuple[int, ...],
     latent_bc_weight: float,
     history_length: int,
+    encoder_hidden_dims: tuple[int, ...] | None = None,
   ):
+    """``encoder_hidden_dims`` sets the goal-encoder widths; ``None`` (the
+    released behaviour) reuses the decoder's ``hidden_dims``."""
     super().__init__()
     if not task_specs:
       raise ValueError("task_specs must be non-empty")
@@ -149,9 +152,10 @@ class MultiEncoderAE(nn.Module):
     self.goal_normalizers = nn.ModuleDict(
       {ts.name: _CudaGraphNormalization(ts.goal_dim) for ts in task_specs}
     )
+    encoder_dims = hidden_dims if encoder_hidden_dims is None else encoder_hidden_dims
     self.encoders = nn.ModuleDict(
       {
-        ts.name: build_mlp(ts.goal_dim, hidden_dims, output_dim=latent_dim)
+        ts.name: build_mlp(ts.goal_dim, encoder_dims, output_dim=latent_dim)
         for ts in task_specs
       }
     )

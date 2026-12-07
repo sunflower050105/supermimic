@@ -1,0 +1,3 @@
+Go2 MJCF and meshes copied from unitree_rl_mjlab (https://github.com/unitreerobotics/unitree_rl_mjlab),
+src/assets/robots/unitree_go2/xmls, Apache License 2.0; derived from MuJoCo Menagerie's
+unitree_go2 model (BSD-3-Clause). Unmodified.
