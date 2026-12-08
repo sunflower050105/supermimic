@@ -223,6 +223,9 @@ class Go2Policy:
       if noise else None
     )
     self.last_action = np.zeros(n)
+    # Joint calibration offset, as mjlab's encoder_bias: the sensor reads q + bias
+    # and the target sent to the actuator is shifted by -bias. Zero unless randomized.
+    self.encoder_bias = np.zeros(n)
     self.history = np.zeros((self.history_length, self.frame_dim))
 
   def reset(self, data: mujoco.MjData, yaw: float = 0.0) -> None:
@@ -248,7 +251,7 @@ class Go2Policy:
     frame = np.concatenate([
       self.projected_gravity(data),
       data.sensordata[self.gyro_slice],
-      data.qpos[self.qpos_adr] - self.default_q,
+      data.qpos[self.qpos_adr] + self.encoder_bias - self.default_q,
       data.qvel[self.qvel_adr],
       self.last_action,
     ])
@@ -268,7 +271,8 @@ class Go2Policy:
     obs = np.concatenate(parts + [command]).astype(np.float32)[None]
     action = self.session.run(None, {self.input_name: obs})[0][0].astype(np.float64)
     self.last_action = action
-    data.ctrl[self.ctrl_ids] = self.default_q + self.action_scale * action
+    target = self.default_q + self.action_scale * action - self.encoder_bias
+    data.ctrl[self.ctrl_ids] = target
 
   def fallen(self, data: mujoco.MjData) -> bool:
     return data.qpos[2] < MIN_ROOT_HEIGHT or 1.0 + self.projected_gravity(data)[2] > MAX_TILT
