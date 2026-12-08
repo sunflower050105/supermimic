@@ -136,6 +136,7 @@ def go2_velocity_env_cfg(
   command.ranges.lin_vel_x = cmd_cfg.lin_vel_x
   command.ranges.lin_vel_y = cmd_cfg.lin_vel_y
   command.ranges.ang_vel_z = cmd_cfg.ang_vel_z
+  command.ranges.heading = None  # mjlab rejects a heading range without heading control
 
   # Observations.
   cfg.observations = {
