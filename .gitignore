@@ -218,3 +218,8 @@ __marimo__/
 **/logs/
 **/wandb/*
 **/artifacts/
+
+# autodl-remote local binding and notes
+.autodl-remote.conf
+.autodl-remote/
+wandb_remote/
