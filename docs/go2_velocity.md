@@ -221,6 +221,31 @@ mjlab's PPO policy turns about 3°/s while standing, so it fails JEPLO's 5° sta
 check. `--warmup-yaw-hold` (not part of JEPLO's protocol) also holds the course
 heading during the warm-up.
 
+Results, successes out of 100 at each speed, with `--warmup-yaw-hold` so that all
+three policies share one protocol. Scan figures in brackets use JEPLO's exact
+protocol; there, PPO is invalid in 89% of trials. The JEPLO row is JEPLO's own
+`my_policy_r2` (depth student) in its own MuJoCo runs: three repeats in the 1.0
+condition, one in the 0.4 one.
+
+| Stair friction, deadline | Speeds (m/s) | PPO (blind) | SuperMimic blind | SuperMimic + scan | JEPLO `my_policy_r2` |
+|---|---|---|---|---|---|
+| 0.4, 16 s (runner default) | 0.8 / 1.0 | 3 / 26 | 0 / 0 | 12 / 81 (15 / 93) | not run |
+| 1.0, 30 s | 0.8 / 1.0 | 65 / 73 | 0 / 0 | 75 / 93 (77 / 98) | 78 / 71, 79 / 52, 73 / 62 |
+| 0.4, 30 s | 0.5 / 0.7 | 1 / 11 | 0 / 0 | 7 / 34 (6 / 33) | 40 / 18 |
+
+- Blind SuperMimic never climbs the first 0.20 m riser. On the training stairs
+  it already stalls from about 0.09 m.
+- The scan policy stalls about seven steps up when it drifts toward the
+  course's side edge. Its 1 m-wide scan then sees the 2 m side drop, which
+  training stairs never have. On stairs widened to 10 m, the same trial
+  reaches the landing. It does better at higher speeds because it reaches the
+  top before drifting far.
+- At JEPLO's 0.4 friction, both PPO and the scan policy are far below their
+  results at friction 1.0. Training's nominal foot friction is 0.6, randomized
+  over 0.3–1.2.
+- The warm-up hold costs the scan policy up to 12 points (81 vs 93). Compare
+  policies only within one protocol.
+
 ```bash
 python3 src/supermimic/scripts/play_go2_mujoco.py \
   --policy logs/go2_stairs/<scan>/policy_velocity.onnx --terrain jeplo --cmd 0.8 0 0
