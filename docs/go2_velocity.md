@@ -113,7 +113,125 @@ The default `--registry_name` points at the authors' W&B registry. Without
 access, convert the LAFAN1 G1 retargets with mjlab's `csv_to_npz` (the BeyondMimic
 procedure) and pass them with `--motion_file`.
 
-## 7. Files
+## 7. Stairs: the blind test, its upper bound and PPO
+
+The blind world model has never seen terrain. On stairs the next state depends
+on ground it cannot observe, so it should fail there: the motivation for
+LI-JEPLO, whose JEPA latent is meant to carry that ground.
+
+**Terrain** (`go2/terrain.py`, `Go2StairsCfg`). JEPLO's stair terrain rebuilt
+from mjlab boxes: 9 m tiles; flat (20% of robots), up stairs (a pit to climb
+out of, 40%) and down stairs (a pyramid to walk down, 40%); step height
+0.04 to 0.20 m over 10 curriculum rows; tread drawn per tile in 0.25 to 0.35 m;
+2 m centre platform. mjlab's `terrain_levels_vel` promotes a robot after it
+walks half a tile, i.e. off the staircase. Reward, commands and randomization
+are the flat task's.
+
+**What changes in the world model** (`Go2TerrainRepresentation`).
+- `z` is the base height above the lowest sole (from forward kinematics), not
+  above the env origin, which on stairs says nothing about the ground
+  underfoot. The fall rule uses it in both the simulator (`fall_above_feet`,
+  foot sites) and imagination. On flat ground it equals the old height.
+- The full state stores the world-frame root position.
+- Upper bound (`--task.stairs.height-scan True`): 187 heights of the base above the
+  known terrain (1.6 x 1.0 m, yaw-aligned) are appended to the WM state, read
+  from a rasterized height map at the imagined pose. The dynamics and the
+  critic get them as state, the actor with its command. Training exports no
+  ONNX for it; `export_go2_stairs.py` writes one (see below).
+
+**Runs** (about 3 h each when all three share the RTX 5090):
+
+```bash
+# Blind SuperMimic
+uv run src/supermimic/scripts/train_go2_stairs.py --runner.run_name go2-stairs-blind
+# Privileged upper bound
+uv run src/supermimic/scripts/train_go2_stairs.py --task.stairs.height-scan True \
+  --runner.run_name go2-stairs-scan
+# Blind PPO (privileged critic with the scan), mjlab's trainer
+uv run src/supermimic/scripts/train_go2_ppo.py Supermimic-Go2-Velocity-Stairs-PPO \
+  --env.scene.num-envs 4096 --agent.run-name go2-stairs-ppo
+```
+
+Logs go to `logs/go2_stairs/` (SuperMimic) and `logs/rsl_rl/go2_stairs_ppo/`
+(PPO). `Curriculum/terrain_levels/*` in W&B shows the mean row per terrain.
+
+**Evaluation** (`scripts/eval_go2_stairs.py`, in mjlab on the GPU). Robots on
+every tile walk straight ahead at 0.6 m/s from the centre platform; success is
+getting past the last step before falling. It reports success and fall rates
+per step height, up and down, and the highest step cleared by at least 80% of
+robots (on that row and every lower one):
+
+```bash
+uv run src/supermimic/scripts/eval_go2_stairs.py --run logs/go2_stairs/<time>
+uv run src/supermimic/scripts/eval_go2_stairs.py --run logs/go2_velocity/<time>  # flat go2_v0
+uv run src/supermimic/scripts/eval_go2_stairs.py --ppo-run logs/rsl_rl/go2_stairs_ppo/<time>
+```
+
+**In plain MuJoCo** (CPU, no GPU or mjlab needed to watch or evaluate):
+
+- `export_go2_stairs.py` writes the training terrain into a run folder as
+  `terrain.npz`: the same boxes, the height map the scan reads, and the tile
+  origins. For the scan run it also writes `policy_velocity.onnx` (input:
+  history, command, 187 scan heights).
+- `play_go2_mujoco.py` then runs any of the three policies on that terrain:
+  `--tile up 5` starts on a tile, `t down 3` in the terminal moves there. For
+  the scan policy it computes the scan as training does (orange dots). The PPO
+  ONNX from mjlab works as is.
+- `eval_go2_stairs_mujoco.py` repeats `eval_go2_stairs.py`'s protocol on the
+  CPU, with training's sensor noise but no domain randomization.
+  On the flat go2_v0 run it matches the GPU evaluation:
+
+  | | Up | Down | Highest step at ≥80% |
+  |---|---|---|---|
+  | CPU | 1% success, 7% falls | 43% success | 0.076 m |
+  | GPU | 1% success, 13% falls | 42% success | 0.076 m |
+
+```bash
+python src/supermimic/scripts/export_go2_stairs.py --run logs/go2_stairs/<time>
+python3 src/supermimic/scripts/play_go2_mujoco.py \
+  --policy logs/go2_stairs/<time>/policy_velocity.onnx --tile up 5 --cmd 0.6 0 0
+python3 src/supermimic/scripts/eval_go2_stairs_mujoco.py \
+  --terrain logs/go2_stairs/<time>/terrain.npz \
+  --policy PPO=logs/rsl_rl/go2_stairs_ppo/<time>/<time>_go2-stairs-ppo.onnx \
+           blind=logs/go2_stairs/<blind>/policy_velocity.onnx \
+           scan=logs/go2_stairs/<scan>/policy_velocity.onnx
+```
+
+**JEPLO's stair benchmark.** `eval_go2_jeplo_stairs.py` rebuilds JEPLO's MuJoCo
+stair test (`JEPLO-main/deployment/evaluation/velocity_benchmark`, terrain
+`benchmark_stairs`):
+- Course: ten 0.20 m rises with 0.30 m runs, 1.6 m wide, and a 1.2 m landing
+  at 2 m, starting 3 m ahead of the robot.
+- Trial: the robot stands for 2 s, then walks with JEPLO's IMU yaw hold.
+- Scoring: JEPLO's `stair_landing_v1` rule. A fall, or leaving the 0.8 m
+  corridor, ends the trial.
+- Friction: the feet's 0.4 by default, or 1.0 on the stairs with
+  `--stair-friction 1.0`.
+
+`tests/test_go2_jeplo_stairs.py` checks the course against JEPLO's scene file
+and the yaw hold against JEPLO's unit test. It also covers the scorer's edge
+cases.
+
+Differences that remain:
+- Robot: training's model, whose feet have no rolling or twisting friction.
+- Perception: blind or training's height scan, where JEPLO uses LiDAR depth.
+- Trials vary only through the training sensor noise.
+
+mjlab's PPO policy turns about 3°/s while standing, so it fails JEPLO's 5° start
+check. `--warmup-yaw-hold` (not part of JEPLO's protocol) also holds the course
+heading during the warm-up.
+
+```bash
+python3 src/supermimic/scripts/play_go2_mujoco.py \
+  --policy logs/go2_stairs/<scan>/policy_velocity.onnx --terrain jeplo --cmd 0.8 0 0
+python3 src/supermimic/scripts/eval_go2_jeplo_stairs.py --warmup-yaw-hold \
+  --stair-friction 1.0 --duration 30 \
+  --policy PPO=logs/rsl_rl/go2_stairs_ppo/<time>/<time>_go2-stairs-ppo.onnx \
+           blind=logs/go2_stairs/<blind>/policy_velocity.onnx \
+           scan=logs/go2_stairs/<scan>/policy_velocity.onnx
+```
+
+## 8. Files
 
 | File | Role |
 |---|---|
@@ -126,4 +244,11 @@ procedure) and pass them with `--motion_file`.
 | `go2/wm_env.py` | imagined env |
 | `go2/runner.py` | training loop |
 | `scripts/train_go2_velocity.py` | entry point |
+| `go2/terrain.py` | stairs generator, terrain height map, height scan |
+| `scripts/train_go2_stairs.py`, `scripts/train_go2_ppo.py` | stairs and PPO entry points |
+| `scripts/eval_go2_stairs.py` | success and falls per step height |
+| `scripts/export_go2_stairs.py` | training terrain and scan-policy ONNX for plain MuJoCo |
+| `scripts/play_go2_mujoco.py` | MuJoCo viewer (flat or stairs, keyboard commands) |
+| `scripts/eval_go2_stairs_mujoco.py` | the stairs evaluation in MuJoCo on the CPU |
+| `scripts/eval_go2_jeplo_stairs.py` | JEPLO's ten-step stair benchmark (course, yaw hold, `stair_landing_v1`) in MuJoCo |
 | `models.py` | `MultiEncoderAE(encoder_hidden_dims=...)`; default keeps released behaviour |
