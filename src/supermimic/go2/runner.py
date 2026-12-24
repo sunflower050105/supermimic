@@ -29,7 +29,7 @@ from tensordict import TensorDict
 from supermimic.envs.world_model_env import sample_start
 from supermimic.go2.config import Go2VelocityTaskCfg
 from supermimic.go2.representation import make_go2_representation
-from supermimic.go2.wm_env import Go2VelocityWorldModelEnv
+from supermimic.go2.wm_env import Go2VelocityWorldModelEnv, actor_goal
 from supermimic.learners.policy_learner import (
   ActorCriticPolicyLearner,
   ActorCriticPolicyLearnerCfg,
@@ -58,6 +58,8 @@ class Go2VelocityRunnerCfg:
 
   wandb_project: str = "supermimic-go2"
   run_name: str | None = None
+  experiment: str = "go2_velocity"
+  """Log folder under ``logs/`` and the default W&B run-name prefix."""
   buffer_size: int = 1000
   """Replay steps per env (Table A.5)."""
   history_length: int = 10
@@ -121,6 +123,7 @@ class Go2VelocityRunner:
       unwrapped.step_dt,
       unwrapped.cfg.decimation,
       default_joint_pos,
+      stairs=getattr(task, "stairs", None),
     ).to(device)
     self._representation.bind(unwrapped, self._sim_context)
 
@@ -135,11 +138,20 @@ class Go2VelocityRunner:
     ).to(device)
 
     rep = self._representation
-    print(f"[INFO] Full state {full_state_dim}, rep state {rep.rep_state_dim}, "
-          f"prediction {rep.prediction_dim}, actions {self._num_actions}")
-    print(f"[INFO] Sim context {self._sim_context.output_dim} dims "
-          f"{[s.name for s in self._sim_context.specs]}")
+    print(
+      f"[INFO] Full state {full_state_dim}, rep state {rep.rep_state_dim}, "
+      f"prediction {rep.prediction_dim}, actions {self._num_actions}"
+    )
+    print(
+      f"[INFO] Sim context {self._sim_context.output_dim} dims "
+      f"{[s.name for s in self._sim_context.specs]}"
+    )
     print(f"[INFO] Action scale {action_scale.tolist()}")
+    if rep.num_scan:
+      print(
+        f"[INFO] Privileged height scan: {rep.num_scan} points in the WM state, "
+        "the critic and the actor goal"
+      )
 
     self.action_manager = unwrapped.action_manager
     self.replay_buffer = ReplayBuffer(
@@ -186,7 +198,7 @@ class Go2VelocityRunner:
     cfg, rep = self.cfg, self._representation
     spec = TaskSpec(
       name=TASK_NAME,
-      goal_dim=self._num_goals,
+      goal_dim=self._num_goals + rep.num_scan,
       extract_training_goal=_no_motion_goal,
     )
     actor = MultiEncoderAE(
@@ -233,7 +245,7 @@ class Go2VelocityRunner:
   # Real-sim observation history (as SuperMimicRunner)
   # ------------------------------------------------------------------
 
-  def _seed_sim_history(self) -> None:
+  def seed_sim_history(self) -> None:
     if self.cfg.history_length == 1:
       return
     seed = self._representation.add_proprio_noise(
@@ -247,7 +259,7 @@ class Go2VelocityRunner:
     assert self._sim_history is not None
     return self._sim_history
 
-  def _advance_sim_history(self, next_actor: torch.Tensor, dones: torch.Tensor) -> None:
+  def advance_sim_history(self, next_actor: torch.Tensor, dones: torch.Tensor) -> None:
     if self.cfg.history_length == 1:
       return
     assert self._sim_history is not None
@@ -260,6 +272,17 @@ class Go2VelocityRunner:
   # Collection
   # ------------------------------------------------------------------
 
+  def actor_input(self, obs: TensorDict) -> TensorDict:
+    """The actor's input from the simulator obs, as deployed: the noisy sensor
+    history and the goal (the command, plus the scan in the upper bound).
+    ``eval_go2_stairs.py`` acts through this too."""
+    rep = self._representation
+    sensor = rep.add_proprio_noise(obs["actor"].to(self.device))
+    goal = obs["goal"].to(self.device)
+    if rep.num_scan:
+      goal = actor_goal(rep, goal, rep.represent(obs["full_state"].to(self.device)))
+    return build_actor_obs_td({TASK_NAME: goal}, self._collection_history(sensor))
+
   def step(self) -> int:
     """One env step of every env: act, step mjlab, log the transition."""
     num_envs = self.env.num_envs
@@ -270,10 +293,7 @@ class Go2VelocityRunner:
       command = obs["goal"].to(self.device)
       sim_ctx = self._sim_context.read(self.env.unwrapped)
 
-      sensor = self._representation.add_proprio_noise(sim_actor_obs)
-      actor_td = build_actor_obs_td(
-        {TASK_NAME: command}, self._collection_history(sensor)
-      )
+      actor_td = self.actor_input(obs)
       actions = self.policy_learner.actor(actor_td)
       if self.cfg.action_noise_std > 0.0:
         actions = actions + self.cfg.action_noise_std * torch.randn_like(actions)
@@ -302,7 +322,7 @@ class Go2VelocityRunner:
         (curr_states.clone(), actions.clone(), actor_td.detach().clone())
       )
 
-      self._advance_sim_history(next_obs["actor"].to(self.device), dones)
+      self.advance_sim_history(next_obs["actor"].to(self.device), dones)
       self.logger.process_env_step(
         rewards, self.env.unwrapped.termination_manager.terminated, extras
       )
@@ -327,14 +347,17 @@ class Go2VelocityRunner:
   # ------------------------------------------------------------------
 
   def _init_logging(self) -> Path:
-    log_dir = Path("logs", "go2_velocity", datetime.now().strftime("%Y-%m-%d_%H-%M-%S"))
+    log_dir = Path(
+      "logs", self.cfg.experiment, datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    )
     log_dir.mkdir(parents=True, exist_ok=True)
     print(f"[INFO] Logging to {log_dir}")
     configs = {"task_cfg": asdict(self.task), "runner_cfg": asdict(self.cfg)}
     (log_dir / "go2_cfg.json").write_text(json.dumps(configs, indent=2, default=str))
     wandb.init(
       project=self.cfg.wandb_project,
-      name=self.cfg.run_name or f"go2-velocity-{log_dir.name}",
+      name=self.cfg.run_name
+      or f"{self.cfg.experiment.replace('_', '-')}-{log_dir.name}",
       config={"env_cfg": asdict(self.env.cfg), **configs},
     )
     return log_dir
@@ -356,7 +379,8 @@ class Go2VelocityRunner:
     if critic is not None:
       torch.save(critic.state_dict(), critic_path)
       files.append(critic_path)
-    if self.cfg.export_onnx:
+    # The scan variant's goal is not the deployable command: no ONNX for it.
+    if self.cfg.export_onnx and not self._representation.num_scan:
       try:
         filename = f"policy_{TASK_NAME}.onnx"
         _export_velocity(
@@ -376,7 +400,7 @@ class Go2VelocityRunner:
     cfg = self.cfg
     log_dir = self._init_logging()
     self.env.reset()
-    self._seed_sim_history()
+    self.seed_sim_history()
     print(f"[INFO] Training for {cfg.max_iterations} iterations")
 
     should_train = Ratio(

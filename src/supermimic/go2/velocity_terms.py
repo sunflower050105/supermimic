@@ -169,6 +169,17 @@ def fall_margin(
   return torch.maximum(tilt, height)
 
 
+def height_above_feet(foot_rel_z: torch.Tensor, foot_radius: float) -> torch.Tensor:
+  """Height of the base above its lowest sole: ``r - min_i z_i``.
+
+  ``foot_rel_z`` (..., F) is the world-frame height of each foot centre relative
+  to the base origin, ``r`` the foot radius. With a foot on flat ground this is
+  the base height above the ground; on stairs it stays the height above where
+  the robot stands, which a blind robot can know from its joints and IMU alone.
+  """
+  return foot_radius - foot_rel_z.amin(dim=-1)
+
+
 def soft_fall_probability(margin: torch.Tensor, softness: float) -> torch.Tensor:
   """Differentiable termination probability ``d_hat`` for imagined rollouts."""
   return torch.sigmoid((margin - 1.0) / softness)

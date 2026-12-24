@@ -13,6 +13,8 @@ from mjlab.envs import mdp as envs_mdp
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 
 from supermimic.go2 import velocity_terms as vt
+from supermimic.go2.robot import FOOT_RADIUS
+from supermimic.go2.terrain import height_scan, heightmap_for, scan_offsets
 
 if TYPE_CHECKING:
   from mjlab.envs import ManagerBasedRlEnv
@@ -79,3 +81,44 @@ def fall(
     height, data.projected_gravity_b[:, 2], min_root_height, max_tilt
   )
   return margin > 1.0
+
+
+def fall_above_feet(
+  env: ManagerBasedRlEnv,
+  min_root_height: float,
+  max_tilt: float,
+  asset_cfg: SceneEntityCfg,
+) -> torch.Tensor:
+  """The fall rule with the base height taken above the lowest sole, not the env
+  origin: on stairs the origin height says nothing about the ground underfoot.
+  ``asset_cfg`` selects the foot sites. The world model scores the same height
+  (``Go2TerrainRepresentation``), from forward kinematics instead of the sites."""
+  data = env.scene[asset_cfg.name].data
+  foot_rel_z = data.site_pos_w[:, asset_cfg.site_ids, 2] - data.root_link_pos_w[:, 2:3]
+  height = vt.height_above_feet(foot_rel_z, FOOT_RADIUS)
+  margin = vt.fall_margin(
+    height, data.projected_gravity_b[:, 2], min_root_height, max_tilt
+  )
+  return margin > 1.0
+
+
+def terrain_scan(
+  env: ManagerBasedRlEnv,
+  size: tuple[float, float],
+  resolution: float,
+  heightmap_resolution: float,
+  asset_cfg: SceneEntityCfg = _ROBOT,
+) -> torch.Tensor:
+  """Privileged height scan: base height above the ground at a yaw-aligned grid
+  of points, read from the rasterized terrain (``go2.terrain``)."""
+  key = (size, resolution)
+  cache = env.__dict__.setdefault("_go2_scan_offsets", {})
+  if key not in cache:
+    cache[key] = scan_offsets(size, resolution, device=env.device)
+  data = env.scene[asset_cfg.name].data
+  return height_scan(
+    heightmap_for(env, heightmap_resolution),
+    data.root_link_pos_w,
+    data.root_link_quat_w,
+    cache[key],
+  )

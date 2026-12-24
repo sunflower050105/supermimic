@@ -31,6 +31,19 @@ if TYPE_CHECKING:
   from supermimic.models import Dynamics
 
 
+def actor_goal(
+  representation: Go2VelocityRepresentation,
+  command: torch.Tensor,
+  rep_state: torch.Tensor,
+) -> torch.Tensor:
+  """The actor's goal input: the command, then the height scan if the
+  representation carries one (the privileged upper bound). The runner builds
+  the collection goal with this too, from the simulator state."""
+  if not representation.num_scan:
+    return command
+  return torch.cat([command, representation.scan(rep_state)], dim=-1)
+
+
 class CommandSampler:
   """Uniform commands over the task ranges, zeroed with ``standing_prob``.
 
@@ -71,7 +84,9 @@ class Go2VelocityWorldModelEnv:
         f"termination_softness must be positive, got {termination_softness}"
       )
     if not 0.0 <= command_relabel_prob <= 1.0:
-      raise ValueError(f"command_relabel_prob must be in [0, 1], got {command_relabel_prob}")
+      raise ValueError(
+        f"command_relabel_prob must be in [0, 1], got {command_relabel_prob}"
+      )
     self.dynamics = dynamics
     self.representation = representation
     self.task = task
@@ -129,12 +144,14 @@ class Go2VelocityWorldModelEnv:
     if self.history_length > 1:
       history = torch.cat([self._past_sensors, history], dim=1)
     critic = torch.cat([self.rep_state, self.command, self.sim_ctx], dim=-1)
-    return build_actor_obs_td({"velocity": self.command}, history, critic)
+    goal = actor_goal(self.representation, self.command, self.rep_state)
+    return build_actor_obs_td({"velocity": goal}, history, critic)
 
   def _reward_and_termination(
     self, actions: torch.Tensor
   ) -> tuple[torch.Tensor, torch.Tensor]:
-    z, g_b, v_b, w_b, qj, _ = decompose_rep_state(self.rep_state)
+    base = self.representation.base(self.rep_state)
+    z, g_b, v_b, w_b, qj, _ = decompose_rep_state(base)
     root_quat = self.aux_state[..., 3:7]
     terms = velocity_terms(
       root_quat,

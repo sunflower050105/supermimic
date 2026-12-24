@@ -97,3 +97,48 @@ class Go2VelocityTaskCfg:
   command: Go2CommandCfg = field(default_factory=Go2CommandCfg)
   domain_rand: Go2DomainRandCfg = field(default_factory=Go2DomainRandCfg)
   episode_length_s: float = 20.0
+
+
+@dataclass
+class Go2StairsCfg:
+  """Up and down pyramid stairs, sized to JEPLO's stair terrain.
+
+  JEPLO (``go2_parkour``) trains on 9 m pyramid stairs with step heights from
+  0.04 to 0.2 m over its difficulty range, treads of 0.25 to 0.35 m and a 2 m
+  platform. Here each difficulty row raises the step height linearly, so row
+  ``r`` of ``num_rows`` has ``0.04 + 0.16 r / (num_rows - 1)`` m steps.
+  """
+
+  num_rows: int = 10
+  """Difficulty levels of the terrain curriculum."""
+  tile_size: float = 9.0
+  border_width: float = 20.0
+  step_height: tuple[float, float] = (0.04, 0.20)
+  tread: tuple[float, float] = (0.25, 0.35)
+  """Tread depth [m], drawn once per tile (JEPLO draws it per tile too)."""
+  platform_width: float = 2.0
+  flat_proportion: float = 0.2
+  up_proportion: float = 0.4
+  """Inverted pyramid: the robot spawns in the pit and climbs out."""
+  down_proportion: float = 0.4
+  """Pyramid: the robot spawns on the top platform and walks down."""
+  max_init_level: int = 2
+  """Robots start uniformly on rows 0..max_init_level."""
+  seed: int = 0
+  """Fixed so every run, and the evaluation, sees the same staircases."""
+  height_scan: bool = False
+  """Privileged upper bound: give the world model, actor and critic a height scan
+  read from the known terrain at the (imagined) base pose. False is the blind run."""
+  scan_size: tuple[float, float] = (1.6, 1.0)
+  """Length and width [m] of the scan grid, centred on the base, yaw-aligned."""
+  scan_resolution: float = 0.1
+  heightmap_resolution: float = 0.02
+  """Cell size [m] of the rasterized terrain the scan and the critic read."""
+
+
+@dataclass
+class Go2StairsTaskCfg(Go2VelocityTaskCfg):
+  """The velocity task on stairs; the reward, commands and randomization are the
+  flat task's, so the two runs differ only in the ground."""
+
+  stairs: Go2StairsCfg = field(default_factory=Go2StairsCfg)

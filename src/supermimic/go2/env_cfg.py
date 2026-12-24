@@ -12,6 +12,10 @@ then narrowed to what SuperMimic needs:
   base CoM); no pushes, which a deterministic world model cannot predict;
 - rewards / terminations: Table A.6, through ``go2.mdp``;
 - commands: Appendix G sampling with Go2-sized ranges.
+
+With a ``Go2StairsTaskCfg`` the same env stands on up and down pyramid stairs
+(``go2.terrain``) with mjlab's terrain curriculum; see ``_apply_stairs``.
+``go2_ppo_env_cfg`` swaps in the observation groups of the PPO baseline.
 """
 
 from __future__ import annotations
@@ -20,18 +24,24 @@ from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.envs import mdp as envs_mdp
 from mjlab.managers import ObservationGroupCfg, ObservationTermCfg
 from mjlab.managers.reward_manager import RewardTermCfg
+from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.managers.termination_manager import TerminationTermCfg
 from mjlab.tasks.velocity.velocity_env_cfg import make_velocity_env_cfg
+from mjlab.utils.noise import UniformNoiseCfg
 
 from supermimic.go2 import mdp as go2_mdp
-from supermimic.go2.config import Go2VelocityTaskCfg
+from supermimic.go2.config import Go2StairsCfg, Go2VelocityTaskCfg
 from supermimic.go2.robot import (
   BASE_BODY_NAME,
   FOOT_GEOM_NAMES,
+  FOOT_SITE_NAMES,
   GO2_ACTION_SCALE,
   get_go2_robot_cfg,
 )
+from supermimic.go2.terrain import stairs_terrain_cfg
+from supermimic.representations import PROPRIO_NOISE_HALF_WIDTHS
 from supermimic.tasks.env_cfgs import (
+  _make_asset_obs_fn,
   _sensor_actor_group,
   joint_pos,
   joint_vel,
@@ -40,6 +50,9 @@ from supermimic.tasks.env_cfgs import (
   root_ori,
   root_pos,
 )
+
+root_pos_w = _make_asset_obs_fn("root_link_pos_w")
+"""World-frame root position; on terrain the scan needs it to find the ground."""
 
 COMMAND_NAME = "twist"
 _KEPT_EVENTS = (
@@ -107,6 +120,7 @@ def go2_velocity_env_cfg(
   """The Go2 velocity env; ``task`` is shared with the world-model env."""
   task = task if task is not None else Go2VelocityTaskCfg()
   cfg = make_velocity_env_cfg()
+  base_terminations, base_curriculum = cfg.terminations, cfg.curriculum
 
   # Scene: flat plane, no terrain or contact sensors (as mjlab's Go1 flat cfg).
   cfg.scene.entities = {"robot": get_go2_robot_cfg()}
@@ -200,6 +214,10 @@ def go2_velocity_env_cfg(
     ),
   }
 
+  stairs = getattr(task, "stairs", None)
+  if stairs is not None:
+    _apply_stairs(cfg, task, stairs, base_terminations, base_curriculum)
+
   cfg.viewer.body_name = BASE_BODY_NAME
   cfg.viewer.distance = 1.5
   cfg.viewer.elevation = -10.0
@@ -207,4 +225,97 @@ def go2_velocity_env_cfg(
   if play:
     cfg.episode_length_s = int(1e9)
 
+  return cfg
+
+
+def _apply_stairs(
+  cfg: ManagerBasedRlEnvCfg,
+  task: Go2VelocityTaskCfg,
+  stairs: Go2StairsCfg,
+  base_terminations: dict,
+  base_curriculum: dict,
+) -> None:
+  """Put the flat env on stairs. Only the ground-dependent parts change:
+
+  - scene: ``go2.terrain`` stairs with mjlab's terrain curriculum
+    (``terrain_levels_vel``: promoted after walking half a tile, i.e. off the
+    staircase; demoted after covering less than half the commanded distance);
+  - full state: world-frame root position, so the scan can find the ground;
+  - fall rule: the Table A.6 rule with the base height above the lowest sole
+    (``go2_mdp.fall_above_feet``), plus mjlab's out-of-bounds truncation;
+  - critic group: a privileged height scan, for the PPO baseline's critic.
+
+  The reward, commands, randomization and the actor's observations are the
+  flat task's.
+  """
+  terrain = cfg.scene.terrain
+  assert terrain is not None
+  terrain.terrain_type = "generator"
+  terrain.terrain_generator = stairs_terrain_cfg(stairs)
+  terrain.max_init_terrain_level = stairs.max_init_level
+  cfg.sim.njmax = 500  # more simultaneous contacts on step edges than on a plane
+
+  cfg.observations["full_state"].terms["root_pos"] = ObservationTermCfg(func=root_pos_w)
+  cfg.observations["critic"].terms["terrain_scan"] = ObservationTermCfg(
+    func=go2_mdp.terrain_scan,
+    params={
+      "size": stairs.scan_size,
+      "resolution": stairs.scan_resolution,
+      "heightmap_resolution": stairs.heightmap_resolution,
+    },
+  )
+
+  cfg.terminations = {
+    "time_out": cfg.terminations["time_out"],
+    "fall": TerminationTermCfg(
+      func=go2_mdp.fall_above_feet,
+      params={
+        "min_root_height": task.termination.min_root_height,
+        "max_tilt": task.termination.max_tilt,
+        "asset_cfg": SceneEntityCfg("robot", site_names=FOOT_SITE_NAMES),
+      },
+    ),
+    "out_of_terrain_bounds": base_terminations["out_of_terrain_bounds"],
+  }
+  cfg.curriculum = {"terrain_levels": base_curriculum["terrain_levels"]}
+  cfg.curriculum["terrain_levels"].params["command_name"] = COMMAND_NAME
+
+
+PPO_HISTORY_LENGTH = 10
+"""The SuperMimic actor's history (``Go2VelocityRunnerCfg.history_length``)."""
+
+
+def _ppo_actor_group(history_length: int = PPO_HISTORY_LENGTH) -> ObservationGroupCfg:
+  """The SuperMimic actor's input for PPO: the same five proprio terms, with the
+  same uniform noise (``PROPRIO_NOISE_HALF_WIDTHS``) and history, plus the
+  command. Here the obs manager adds the noise; SuperMimic adds it itself so
+  imagination shares it."""
+  terms: dict[str, ObservationTermCfg] = {}
+  for name, term in _sensor_actor_group().terms.items():
+    half = PROPRIO_NOISE_HALF_WIDTHS[name]
+    terms[name] = ObservationTermCfg(
+      func=term.func,
+      params=dict(term.params),
+      noise=UniformNoiseCfg(n_min=-half, n_max=half) if half > 0.0 else None,
+      history_length=history_length,
+    )
+  terms["command"] = ObservationTermCfg(
+    func=envs_mdp.generated_commands, params={"command_name": COMMAND_NAME}
+  )
+  return ObservationGroupCfg(
+    terms=terms, concatenate_terms=True, enable_corruption=True
+  )
+
+
+def go2_ppo_env_cfg(
+  task: Go2VelocityTaskCfg | None = None, play: bool = False
+) -> ManagerBasedRlEnvCfg:
+  """The same env for the PPO baseline: a noisy proprio-history actor and the
+  privileged critic (with the height scan on stairs). Everything else, the
+  reward included, is the SuperMimic env's."""
+  cfg = go2_velocity_env_cfg(task, play=play)
+  cfg.observations = {
+    "actor": _ppo_actor_group(),
+    "critic": cfg.observations["critic"],
+  }
   return cfg
