@@ -226,7 +226,7 @@ def _still_policy(path):
   onnx.save(model, str(path))
 
 
-@pytest.mark.parametrize("warmup_yaw_hold", [False, True])
+@pytest.mark.parametrize("warmup_yaw_hold", [False, True])  # with centering too
 def test_a_standing_robot_times_out(tmp_path, warmup_yaw_hold):
   _still_policy(tmp_path / "still.onnx")
   cfg = {
@@ -234,11 +234,21 @@ def test_a_standing_robot_times_out(tmp_path, warmup_yaw_hold):
     "stair_friction": None,
     "yaw_hold": True,
     "warmup_yaw_hold": warmup_yaw_hold,
+    "stair_centering": warmup_yaw_hold,
     "seed": 0,
   }
   rows = jeplo.run_trials(("still", str(tmp_path / "still.onnx"), 0.8, range(2), cfg))
   assert [r["outcome"] for r in rows] == ["timeout", "timeout"]
   assert all(r["steps_climbed"] == 0 and abs(r["progress_m"]) < 0.1 for r in rows)
   assert all(r["duration_s"] == pytest.approx(1.0) for r in rows)
+  assert all(r["max_abs_y_m"] < 0.1 and r["max_abs_yaw_deg"] < 5 for r in rows)
   summary = jeplo.summarize(rows, ["still"], [0.8])
   assert summary[0]["valid_trials"] == 2 and summary[0]["success_rate"] == 0.0
+
+
+def test_centering_matches_jeplo():
+  """run.py's stair_centering_vy with its defaults (kp 0.8, limit 0.3)."""
+  assert jeplo.centering_vy(0.2) == pytest.approx(-0.16)
+  assert jeplo.centering_vy(-0.1) == pytest.approx(0.08)
+  assert jeplo.centering_vy(0.6) == -0.3
+  assert jeplo.centering_vy(-0.6) == 0.3

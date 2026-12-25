@@ -246,6 +246,30 @@ condition, one in the 0.4 one.
 - The warm-up hold costs the scan policy up to 12 points (81 vs 93). Compare
   policies only within one protocol.
 
+**JEPLO's recent protocol, repeated as JEPLO did.** Both SuperMimic policies
+pass JEPLO's start check, so these runs use its exact protocol: stair friction
+1.0, 30 s, 0.8 / 1.0 m/s, 100 trials per speed, seeds 0, 100 and 200
+(`logs/go2_stairs/jeplo_benchmark/supermimic_standard_friction1_30s/`).
+Each cell gives successes out of 100 at 0.8 / 1.0 m/s.
+
+| Policy | Seed 0 | Seed 100 | Seed 200 | With stair centering (seed 0) |
+|---|---|---|---|---|
+| SuperMimic blind | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| SuperMimic + scan | 77 / 98 | 71 / 98 | 74 / 98 | 100 / 100 |
+| JEPLO `my_policy_r2` (its own runs, seeds 0 / 100 / 200) | 78 / 71 | 79 / 52 | 73 / 62 | not run |
+
+The scan policy's failures are drift, not climbing. With `--stair-centering`
+(JEPLO's privileged diagnostic, which removes sideways drift) it succeeds in
+all 200 trials. Without centering, the trials at 0.8 m/s reach a median
+largest yaw of 12–14° and a median largest sideways offset of 0.52–0.58 m.
+Despite the yaw hold, the robot either walks off the side (7–9 trials per
+seed) or stalls near the edge, where its scan sees the drop (14–18). At
+1.0 m/s it reaches the top sooner: median 4–5° and 0.27 m. Blind SuperMimic
+never climbs the first riser, even with centering.
+`supermimic_vs_jeplo.png` in that folder plots the table. The comparison with
+JEPLO is not like for like: the scan reads exact heights, while JEPLO's
+policy uses LiDAR depth.
+
 ```bash
 python3 src/supermimic/scripts/play_go2_mujoco.py \
   --policy logs/go2_stairs/<scan>/policy_velocity.onnx --terrain jeplo --cmd 0.8 0 0

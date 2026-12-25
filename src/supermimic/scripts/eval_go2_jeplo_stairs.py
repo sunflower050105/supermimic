@@ -35,6 +35,10 @@ What still differs from JEPLO's runs:
 - Trials differ only in training's sensor noise, seeded per trial; the seeds
   are paired across speeds. JEPLO adds no pose randomization either.
 
+``--stair-centering`` is JEPLO's own diagnostic, not its benchmark: from the
+simulator's lateral position it commands ``vy = clamp(-0.8 y, -0.3, 0.3)``
+toward the centre line. It separates climbing from drifting off the course.
+
 ``--warmup-yaw-hold`` is not JEPLO's protocol: the yaw hold also runs during the
 warmup, steering back to the course heading. mjlab's PPO policy steps in place
 and turns about 3 degrees/s at zero command, so after 2 s most of its trials
@@ -114,6 +118,8 @@ FALL_Z, FALL_TILT_DEG, FALL_HOLD_S = 0.16, 60.0, 0.2
 CORRIDOR = 0.8
 # Yaw hold (deploy.cpp defaults; imu_yaw_hold.h).
 YAW_KP, YAW_KD, YAW_MAX_WZ = 2.0, 0.25, 1.0
+# Stair centering, JEPLO's privileged diagnostic (run.py --center-kp, --center-max-vy).
+CENTER_KP, CENTER_MAX_VY = 0.8, 0.3
 
 
 def benchmark_terrain() -> Terrain:
@@ -225,6 +231,14 @@ class YawHold:
   def correction(self, yaw: float, gyro_z: float, target: float) -> float:
     error = math.atan2(math.sin(target - yaw), math.cos(target - yaw))
     return float(np.clip(self.kp * error - self.kd * gyro_z, -self.max_wz, self.max_wz))
+
+
+def centering_vy(
+  y: float, kp: float = CENTER_KP, max_vy: float = CENTER_MAX_VY
+) -> float:
+  """JEPLO's ``stair_centering_vy``: strafe toward the course centre line (y = 0),
+  from the simulator's lateral position. Privileged: a diagnostic only."""
+  return float(np.clip(-kp * y, -max_vy, max_vy))
 
 
 def tilt_deg(xmat: np.ndarray) -> float:
@@ -368,7 +382,7 @@ def run_trials(job: tuple) -> list[dict]:
       or abs(start[1]) > START_MAX_XY
       or abs(start_yaw) > START_MAX_YAW_DEG
     ):
-      rows.append({**row, **_result("invalid", start, data, 0.0, None, 0.0, 0.0)})
+      rows.append({**row, **_result("invalid", start, data, 0.0, None)})
       continue
     rows.append({**row, **trial_after_warmup(model, data, policy, speed, cfg, gyro_z)})
   return rows
@@ -387,15 +401,18 @@ def trial_after_warmup(
   scorer = LandingScorer(model)
   hold = YawHold() if cfg["yaw_hold"] else None
   start = data.qpos[:3].copy()
-  elapsed, fall_s, max_tilt, max_climb = 0.0, 0.0, 0.0, 0.0
+  elapsed, fall_s = 0.0, 0.0
+  stats = {"max_tilt": 0.0, "max_climb": 0.0, "max_abs_y": 0.0, "max_abs_yaw": 0.0}
   terrain = policy.terrain
   while True:
     tilt = tilt_deg(data.xmat[base])
     if elapsed > 0:
       fall = data.xpos[base, 2] < FALL_Z or tilt > FALL_TILT_DEG
       fall_s = fall_s + CONTROL_DT if fall else 0.0
-    max_tilt = max(max_tilt, tilt)
-    max_climb = max(max_climb, float(terrain.ground(data.qpos[:2])))
+    stats["max_tilt"] = max(stats["max_tilt"], tilt)
+    stats["max_climb"] = max(stats["max_climb"], float(terrain.ground(data.qpos[:2])))
+    stats["max_abs_y"] = max(stats["max_abs_y"], abs(float(data.xpos[base, 1])))
+    stats["max_abs_yaw"] = max(stats["max_abs_yaw"], abs(yaw_deg(data.qpos[3:7])))
     scorer.update(data, elapsed)
     if fall_s >= FALL_HOLD_S - 1e-9:
       outcome = "fall"
@@ -407,14 +424,22 @@ def trial_after_warmup(
       outcome = "timeout"
     else:
       wz = hold.update(data.qpos[3:7], data.sensordata[gyro_z], speed) if hold else 0.0
-      control_step(model, data, policy, np.array([speed, 0.0, wz]))
+      vy = centering_vy(float(data.xpos[base, 1])) if cfg["stair_centering"] else 0.0
+      control_step(model, data, policy, np.array([speed, vy, wz]))
       elapsed += CONTROL_DT
       continue
     ascent = scorer.achieved_at if outcome == "success" else None
-    return _result(outcome, start, data, elapsed, ascent, max_tilt, max_climb)
+    return _result(outcome, start, data, elapsed, ascent, stats)
 
 
-def _result(outcome, start, data, elapsed, ascent, max_tilt, max_climb) -> dict:
+def _result(outcome, start, data, elapsed, ascent, stats=None) -> dict:
+  stats = stats or {
+    "max_tilt": 0.0,
+    "max_climb": 0.0,
+    "max_abs_y": 0.0,
+    "max_abs_yaw": 0.0,
+  }
+  max_climb = stats["max_climb"]
   progress = float(data.qpos[0] - start[0])
   return {
     "outcome": outcome,
@@ -426,7 +451,10 @@ def _result(outcome, start, data, elapsed, ascent, max_tilt, max_climb) -> dict:
     "max_climb_m": round(max_climb, 3),
     "steps_climbed": int(round(max_climb / RISE)),
     "mean_speed_mps": round(progress / elapsed, 3) if elapsed > 0 else 0.0,
-    "max_tilt_deg": round(max_tilt, 1),
+    "max_tilt_deg": round(stats["max_tilt"], 1),
+    # Drift: the largest distance from the centre line and from the course heading.
+    "max_abs_y_m": round(stats["max_abs_y"], 3),
+    "max_abs_yaw_deg": round(stats["max_abs_yaw"], 1),
     "start_x_m": round(float(start[0]), 3),
     "start_y_m": round(float(start[1]), 3),
     "scoring_rule": SCORING_RULE,
@@ -459,6 +487,12 @@ def summarize(
           "median_ascent_time_s": float(np.median(times)) if times else None,
           "median_steps_climbed": (
             float(np.median([x["steps_climbed"] for x in valid])) if valid else None
+          ),
+          "median_max_abs_y_m": (
+            float(np.median([x["max_abs_y_m"] for x in valid])) if valid else None
+          ),
+          "median_max_abs_yaw_deg": (
+            float(np.median([x["max_abs_yaw_deg"] for x in valid])) if valid else None
           ),
         }
       )
@@ -526,6 +560,7 @@ def plot(summary: list[dict], cfg: dict, out: Path) -> None:
     f"stair friction {friction:g}, {cfg['duration']:g} s deadline, "
     f"{cfg['trials']} trials per speed, yaw hold {'on' if cfg['yaw_hold'] else 'off'}"
     + (" (also in the warmup)" if cfg["warmup_yaw_hold"] else "")
+    + (", stair centering (privileged diagnostic)" if cfg["stair_centering"] else "")
     + ".",
     fontsize=10,
     color="#666666",
@@ -555,6 +590,12 @@ def main() -> None:
     help="not in JEPLO: during the 2 s warmup, steer back to the course heading "
     "(for policies that turn while standing, such as mjlab's PPO)",
   )
+  parser.add_argument(
+    "--stair-centering",
+    action="store_true",
+    help="JEPLO's privileged diagnostic: command vy = clamp(-0.8 y, +-0.3) toward "
+    "the centre line, from the simulator's position",
+  )
   parser.add_argument("--seed", type=int, default=0)
   parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 2))
   parser.add_argument("--chunk", type=int, default=10, help="trials per job")
@@ -567,6 +608,7 @@ def main() -> None:
     "stair_friction": args.stair_friction,
     "yaw_hold": not args.no_yaw_hold,
     "warmup_yaw_hold": args.warmup_yaw_hold,
+    "stair_centering": args.stair_centering,
     "seed": args.seed,
     "trials": args.repeats,
   }
@@ -576,6 +618,8 @@ def main() -> None:
     + "-".join(f"{v:g}" for v in args.speeds)
     + ("_no-yaw-hold" if args.no_yaw_hold else "")
     + ("_warmup-hold" if args.warmup_yaw_hold else "")
+    + ("_centering" if args.stair_centering else "")
+    + (f"_seed{args.seed}" if args.seed else "")
   )
   out = Path(args.out or REPO_ROOT / "logs/go2_stairs/jeplo_benchmark" / condition)
   jobs = [
